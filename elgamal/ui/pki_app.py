@@ -56,7 +56,7 @@ class NetworkApp(tk.Tk):
         bar = ttk.Frame(outer)
         bar.pack(fill='x', pady=6)
         self.action_buttons = {}
-        for title, fn in [('Запустить узел', self.start), ('Получить свой сертификат', self.enroll), ('Получить', self.refresh), ('Удостоверить отправителя', self.certify_received)]:
+        for title, fn in [('Запустить узел', self.start), ('Получить свой сертификат', self.enroll), ('Продлить сертификат', self.renew), ('Получить', self.refresh), ('Удостоверить отправителя', self.certify_received)]:
             button = ttk.Button(bar, text=title, command=lambda f=fn: self.run(f))
             button.pack(side='left', padx=3)
             self.action_buttons[title] = button
@@ -78,12 +78,18 @@ class NetworkApp(tk.Tk):
         ttk.Button(exchange, text='Подписать и отправить по сети →', command=lambda: self.run(self.send)).pack(anchor='w', pady=5)
         ttk.Label(exchange, text='3. Полученные сообщения и проверка подписи:').pack(anchor='w')
         self.inbox = self.text(exchange, 12)
-        self.log = self.text(info, 25)
-        self.revoke_frame = ttk.LabelFrame(info, text='Отзыв сертификатов, выданных этим центром', padding=6)
+        self.revoke_frame = ttk.LabelFrame(info, text='Управление выданными сертификатами', padding=8)
         self.revoke_frame.pack(fill='x')
+        self.revoke_hint = tk.StringVar(value='Запустите узел, чтобы увидеть выданные им сертификаты.')
+        ttk.Label(self.revoke_frame, textvariable=self.revoke_hint).pack(anchor='w', pady=(0, 5))
+        controls = ttk.Frame(self.revoke_frame)
+        controls.pack(fill='x')
         self.revoke_subject = ttk.Combobox(self.revoke_frame, state='readonly', postcommand=self.refresh_issued)
-        self.revoke_subject.pack(side='left', fill='x', expand=True)
-        ttk.Button(self.revoke_frame, text='Отозвать', command=lambda: self.run(self.revoke_certificate)).pack(side='left', padx=4)
+        self.revoke_subject.pack(in_=controls, side='left', fill='x', expand=True)
+        ttk.Button(controls, text='Обновить', command=lambda: self.run(self.refresh_issued)).pack(side='left', padx=4)
+        self.revoke_button = ttk.Button(controls, text='Отозвать выбранный сертификат', command=lambda: self.run(self.revoke_certificate))
+        self.revoke_button.pack(side='left')
+        self.log = self.text(info, 25)
         ttk.Button(info, text='Ключ скомпрометирован — заменить', command=lambda: self.run(self.rotate)).pack(fill='x')
         self.update_role_fields()
 
@@ -118,10 +124,10 @@ class NetworkApp(tk.Tk):
                     widget.grid()
                 else:
                     widget.grid_remove()
-        for title in ('Получить свой сертификат', 'Получить', 'Удостоверить отправителя'):
+        for title in ('Получить свой сертификат', 'Продлить сертификат', 'Получить', 'Удостоверить отправителя'):
             button = self.action_buttons[title]
             button.pack_forget()
-            if (title == 'Получить свой сертификат' and index != 0) or (title != 'Получить свой сертификат' and index == 2):
+            if (title in ('Получить свой сертификат', 'Продлить сертификат') and index != 0) or (title not in ('Получить свой сертификат', 'Продлить сертификат') and index == 2):
                 button.pack(side='left', padx=3)
         if index == 2:
             self.tabs.add(self.exchange_tab, text='Сообщения')
@@ -133,9 +139,15 @@ class NetworkApp(tk.Tk):
     def refresh_issued(self):
         if self.node is None:
             self.revoke_subject['values'] = []
+            self.revoke_hint.set('Сначала запустите узел УЦ.')
             return
-        self.revoke_subject['values'] = sorted(name for name, chain in self.node.registry.items()
-                                               if chain[-1]['body']['issuer'] == self.node.name)
+        issued = sorted(name for name, chain in self.node.registry.items()
+                        if chain[-1]['body']['issuer'] == self.node.name)
+        self.revoke_subject['values'] = issued
+        self.revoke_hint.set(f'Центр {self.node.name} выдал сертификаты: {len(issued)}. Отзыв действует на выбранный сертификат; при отзыве УЦ его ветвь перестанет проходить проверку.')
+        if self.revoke_subject.get() not in issued:
+            self.revoke_subject.set(issued[0] if issued else '')
+        self.revoke_button.configure(state='normal' if issued else 'disabled')
 
     def revoke_certificate(self):
         self.require_node()
@@ -172,8 +184,15 @@ class NetworkApp(tk.Tk):
         if not name:
             raise ValueError('Введите имя')
         node = Node(name, ['root', 'ca', 'user'][self.role.current()])
-        node.serve(int(self.fields['Порт'].get()))
+        try:
+            node.serve(int(self.fields['Порт'].get()))
+        except Exception:
+            node.close()
+            raise
         self.node = node
+        if node.role == 'root' and node.public is not None and not node.chain:
+            node.chain = [node.certificate(node.name, 'root', asdict(node.public))]
+            node.save()
         self.role.configure(state='disabled')
         self.status.set(f'Узел {name} запущен; роль {node.role}')
         if node.public is not None:
@@ -211,16 +230,88 @@ class NetworkApp(tk.Tk):
         self.write({'Цепочка сертификатов': self.node.chain})
         self.status.set('Сертификат получен, узел зарегистрирован')
 
-    def generate(self):
+    def renew(self):
         self.require_node()
-        if self.node.public is not None and not messagebox.askyesno('Замена ключа', 'Ключи уже существуют. Заменить их и сбросить локальные сертификаты? Потребуется повторное удостоверение; сетевой отзыв старых сертификатов пока не реализован.'):
+        if self.node.public is None:
+            raise ValueError('Сначала сгенерируйте ключи')
+        if self.node.role == 'root':
+            cert, cert_log = self.node.certificate_with_log(
+                self.node.name, 'root', asdict(self.node.public))
+            self.node.chain = [cert]
+            self.node.trusted_root = asdict(self.node.public)
+            self.node.save()
+            self.log.insert('end', cert_log + '\n')
+            self.write({'Новый корневой сертификат': cert})
+            self.status.set('Корневой сертификат обновлён; УЦ должны продлить свои сертификаты')
             return
+        root_url = self.fields['Корневой URL'].get().strip()
+        root = request(root_url, '/root')
+        if len(root) != 1 or root[0]['body']['role'] != 'root':
+            raise ValueError('По адресу не найден корневой сертификат')
+        checked(root[0], root[0]['body']['public'])
+        root_public = root[0]['body']['public']
+        if self.node.trusted_root != root_public:
+            if not messagebox.askyesno('Новый ключ корня', 'Ключ корня изменился. Принять текущий корневой сертификат как новую точку доверия?'):
+                return
+            self.node.trusted_root = root_public
+        issuer = root_url if self.node.role == 'ca' else self.fields['URL своего УЦ'].get().strip()
+        body = {'subject': self.node.name, 'role': self.node.role, 'public': asdict(self.node.public)}
+        chain = request(issuer, '/enroll', signed(body, self.node.private))
+        self.node.chain = root
+        self.node.validate(chain)
+        self.node.chain = chain
+        self.write({'Сертификат подписан вышестоящим УЦ': chain[-1]})
+        self.node.parent_url = root_url
+        if self.node.role == 'ca':
+            request(root_url, '/publish', {
+                'chain': chain,
+                'url': self.fields['Собственный URL (для УЦ)'].get().strip(),
+                'proof': signed({'register': self.node.name}, self.node.private),
+            })
+        self.node.save()
+        self.write({'Обновлённая цепочка сертификатов': chain})
+        self.status.set('Сертификат обновлён; цепочка сохранена')
+
+    def generate(self):
+        if self.node is None and self.role.current() == 0:
+            # Для корневого УЦ сначала создаём узел без ключей; кнопка генерации
+            # затем выпускает его ключевую пару и самоподписанный сертификат.
+            name = self.fields['Имя'].get().strip()
+            if not name:
+                raise ValueError('Введите имя корневого УЦ')
+            self.node = Node(name, 'root')
+            self.role.configure(state='disabled')
+        self.require_node()
+        old_chain = self.node.chain
+        if self.node.public is not None:
+            if not messagebox.askyesno('Замена ключа', 'Сначала отозвать действующий сертификат у издателя, затем создать и сохранить новую пару ключей?'):
+                return
+            if self.node.role == 'root':
+                old_root = old_chain[0] if old_chain else self.node.certificate(
+                    self.node.name, 'root', asdict(self.node.public))
+                self.node.revoked.append(self.node.certificate_id(old_root))
+                self.node.save()
+            elif not old_chain:
+                if self.node.role != 'root':
+                    raise ValueError('Нет сертификата для отзыва. Сначала получите сертификат')
+            else:
+                issuer_url = (self.fields['Корневой URL'].get() if self.node.role == 'ca'
+                              else self.fields['URL своего УЦ'].get())
+                request(issuer_url, '/revoke', {'name': self.node.name,
+                                                'certificate': old_chain[-1]})
+        # Первая генерация ключа допустима для любого уже созданного узла.
         value = self.selected_p.get().strip()
         log = self.node.replace_compromised_key(bits=int(self.bits.get()), selected_p=int(value) if value else None)
         self.log.insert('end', log + '\n')
+        if self.node.role == 'root':
+            cert, cert_log = self.node.certificate_with_log(
+                self.node.name, 'root', asdict(self.node.public))
+            self.node.chain = [cert]
+            self.node.save()
+            self.log.insert('end', cert_log + '\n')
         self.seen.clear()
         self.write({'Новый открытый ключ': asdict(self.node.public)})
-        self.status.set('Ключ заменён и сохранён. Требуется повторная сертификация подчинённых узлов.')
+        self.status.set('Старый сертификат отозван, ключ заменён. Узлам нужно получить новые сертификаты.')
 
     def rotate(self):
         self.generate()

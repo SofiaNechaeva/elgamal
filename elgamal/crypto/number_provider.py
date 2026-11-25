@@ -10,7 +10,6 @@ _counter_lock = threading.Lock()
 
 
 def _read_processor_counters() -> bytes:
-    print("куку")
     if sys.platform.startswith('linux'):
         try:
             with open('/proc/stat', 'rb') as stat:
@@ -34,8 +33,6 @@ $samples = Get-Counter -Counter $set.Paths -ErrorAction SilentlyContinue
 if (-not $samples) { throw 'Processor counters are unavailable' }
 $samples.CounterSamples | ForEach-Object { '{0}={1:R}' -f $_.Path, $_.CookedValue }
 """
-    print(command)
-    print( base64.b64encode(command.encode('utf-16le')).decode('ascii'))
     encoded = base64.b64encode(command.encode('utf-16le')).decode('ascii')
     try:
         data = subprocess.check_output(
