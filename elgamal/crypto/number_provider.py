@@ -10,6 +10,7 @@ _counter_lock = threading.Lock()
 
 
 def _read_processor_counters() -> bytes:
+    print("куку")
     if sys.platform.startswith('linux'):
         try:
             with open('/proc/stat', 'rb') as stat:
@@ -33,6 +34,8 @@ $samples = Get-Counter -Counter $set.Paths -ErrorAction SilentlyContinue
 if (-not $samples) { throw 'Processor counters are unavailable' }
 $samples.CounterSamples | ForEach-Object { '{0}={1:R}' -f $_.Path, $_.CookedValue }
 """
+    print(command)
+    print( base64.b64encode(command.encode('utf-16le')).decode('ascii'))
     encoded = base64.b64encode(command.encode('utf-16le')).decode('ascii')
     try:
         data = subprocess.check_output(
@@ -45,21 +48,49 @@ $samples.CounterSamples | ForEach-Object { '{0}={1:R}' -f $_.Path, $_.CookedValu
         raise RuntimeError('Данные не были получены')
     return data
 
+def integer_to_bytes(number: int, length: int) -> bytes:
+    if number < 0 or number >= (1 << (8 * length)):
+        raise ValueError("Число не помещается в указанное количество байтов")
+
+    result = bytearray(length)
+
+    for i in range(length):
+        shift = 8 * (length - 1 - i)
+        result[i] = (number >> shift) & 255
+
+    return bytes(result)
+
+def bytes_to_integer(data: bytes) -> int:
+    number = 0
+
+    for byte in data:
+        number = (number << 8) | byte
+
+    return number
+
+import hashlib
 
 def _random_bits(bits: int) -> int:
     global _counter_state, _counter_index
+
     with _counter_lock:
         if _counter_state is None:
-            _counter_state = hashlib.sha256(_read_processor_counters()).digest()
+            _counter_state = hashlib.sha256(
+                _read_processor_counters()
+            ).digest()
+
         output = bytearray()
+
         while len(output) * 8 < bits:
             _counter_index += 1
-            _counter_state = hashlib.sha256(
-                _counter_state + _counter_index.to_bytes(16, 'big')
-            ).digest()
+            counter_bytes = integer_to_bytes(_counter_index, 16)
+            data = _counter_state + counter_bytes
+            _counter_state = hashlib.sha256(data).digest()
             output.extend(_counter_state)
-        return int.from_bytes(output, 'big') >> (len(output) * 8 - bits)
 
+        number = bytes_to_integer(output)
+        extra = len(output) * 8 - bits
+        return number >> extra
 
 def random_integer(low: int, high: int) -> int:
     if low > high:
