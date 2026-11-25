@@ -32,10 +32,14 @@ def checked(packet, public):
 
 
 def request(url, path, body=None):
-    req = urllib.request.Request(url.rstrip('/') + path, data=packed(body) if body is not None else None,
+    endpoint = url.rstrip('/') + path
+    req = urllib.request.Request(endpoint, data=packed(body) if body is not None else None,
                                  headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=5) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            return json.load(response)
+    except Exception as error:
+        raise RuntimeError(f'Не удалось подключиться к {endpoint}: {error}') from error
 
 
 class Node:
@@ -86,6 +90,16 @@ class Node:
             self.ca_urls.pop(name, None)
             self.save()
 
+    def revoke_certificate(self, certificate):
+        """Отзывает конкретный выданный сертификат, сохраняя запись для перевыпуска."""
+        with self.lock:
+            if certificate['body']['issuer'] != self.name:
+                raise ValueError('Этот центр не выдавал сертификат')
+            cert_id = self.certificate_id(certificate)
+            if cert_id not in self.revoked:
+                self.revoked.append(cert_id)
+            self.save()
+
     def check_status(self, chain):
         self.validate(chain)
         if self.role == 'root':
@@ -108,19 +122,37 @@ class Node:
     def replace_compromised_key(self, bits=32, selected_p=None):
         public, private, log = make_keys(bits=bits, selected_p=selected_p)
         with self.lock:
+            old_chain = self.chain
+            if self.role == 'root' and old_chain:
+                self.revoked.append(self.certificate_id(old_chain[0]))
             self.public, self.private = public, private
-            self.chain, self.registry, self.messages = [], {}, []
-            if self.role == 'root':
-                self.chain = [self.certificate(self.name, self.role, asdict(public))]
+            self.chain, self.messages = [], []
+            if self.role != 'root':
+                self.registry = {}
             self.save()
         return log
 
+    def certificate_with_log(self, name, role, public):
+        body = {'subject': name, 'role': role, 'issuer': self.name,
+                'public': public, 'expires': int(time.time()) + 86400}
+        signature, sign_log = sign(packed(body), self.private)
+        cert = {'body': body, 'signature': asdict(signature)}
+        log = ['СОЗДАНИЕ КОРНЕВОГО СЕРТИФИКАТА' if self.role == 'root' and role == 'root' else 'ВЫДАЧА СЕРТИФИКАТА',
+               f"Поля сертификата: subject={name}; role={role}; issuer={self.name}; expires={body['expires']}",
+               f'Открытый ключ: {public}', 'Подпись сертификата вычислена закрытым ключом издателя:', sign_log,
+               f'Сертификат JSON: {json.dumps(cert, ensure_ascii=False, indent=2)}']
+        return cert, '\n'.join(log)
+
     def certificate(self, name, role, public):
-        return signed({'subject': name, 'role': role, 'issuer': self.name,
-                       'public': public, 'expires': int(time.time()) + 86400}, self.private)
+        return self.certificate_with_log(name, role, public)[0]
 
     def validate(self, chain):
-        if not self.chain or not 1 <= len(chain) <= 3 or chain[0] != self.chain[0]:
+        if not chain or len(chain) > 3:
+            raise ValueError('Недоверенная цепочка')
+        if self.role == 'root':
+            if chain[0] != self.chain[0]:
+                raise ValueError('Недоверенная цепочка')
+        elif not self.chain or chain[:len(self.chain)] != self.chain:
             raise ValueError('Недоверенная цепочка')
         for index, cert in enumerate(chain):
             body = cert['body']
@@ -135,6 +167,16 @@ class Node:
             if path == '/status':
                 self.check_status(data['chain'])
                 return signed({'active': True, 'certificate': self.certificate_id(data['chain'][-1])}, self.private)
+            if path == '/revoke':
+                name = data['name']
+                certificate = data['certificate']
+                if certificate['body']['subject'] != name:
+                    raise ValueError('Имя не соответствует сертификату')
+                registered = self.registry.get(name)
+                if registered is None or registered[-1] != certificate:
+                    raise ValueError('Сертификат не является текущим в реестре издателя')
+                self.revoke_certificate(certificate)
+                return {'revoked': self.certificate_id(certificate)}
             if path == '/deliver' and self.role == 'user':
                 self.transport.queue.put(packed(data))
                 return {'ok': True}
@@ -174,11 +216,17 @@ class Node:
                 existing = self.registry.get(name)
                 if existing and existing[-1]['body']['public'] == body['public'] and existing[-1]['body']['role'] == expected:
                     return existing
-                if not name.strip() or name in self.registry or name in [c['body']['subject'] for c in self.chain]:
+                if not name.strip() or name in [c['body']['subject'] for c in self.chain]:
                     raise ValueError('Имя пустое или уже занято')
+                if existing:
+                    old_cert = existing[-1]
+                    if self.certificate_id(old_cert) not in self.revoked:
+                        raise ValueError('Сначала отзовите действующий сертификат')
+                    self.registry.pop(name)
                 if sum(c[-1]['body']['role'] == expected for c in self.registry.values()) >= 2:
                     raise ValueError('У центра уже два подчинённых')
-                chain = self.chain + [self.certificate(name, expected, body['public'])]
+                cert, _ = self.certificate_with_log(name, expected, body['public'])
+                chain = self.chain + [cert]
                 self.registry[name] = chain
                 self.save()
                 return chain
@@ -188,13 +236,13 @@ class Node:
                 identity = self.validate(data['chain'])
                 if any(self.certificate_id(c) in self.revoked for c in data['chain']):
                     raise ValueError('Отозванный сертификат нельзя зарегистрировать повторно')
-                if identity['role'] == 'ca' and self.registry.get(identity['subject']) != data['chain']:
-                    raise ValueError('Сначала получите новый сертификат у корня')
                 if checked(data['proof'], identity['public']) != {'register': identity['subject']}:
                     raise ValueError('Неверное доказательство владения ключом')
                 old = self.registry.get(identity['subject'])
                 if old and old != data['chain']:
-                    raise ValueError('Имя уже занято')
+                    if self.certificate_id(old[-1]) not in self.revoked:
+                        raise ValueError('Сначала отзовите действующий сертификат')
+                    self.registry.pop(identity['subject'])
                 self.registry[identity['subject']] = data['chain']
                 if identity['role'] == 'ca' and data.get('url'):
                     self.ca_urls[identity['subject']] = data['url']
@@ -259,7 +307,12 @@ class Node:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-        if self.root_guard:
-            self.root_guard.close()
+        server = getattr(self, 'server', None)
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+            del self.server
+        root_guard = getattr(self, 'root_guard', None)
+        if root_guard:
+            root_guard.close()
+            self.root_guard = None
