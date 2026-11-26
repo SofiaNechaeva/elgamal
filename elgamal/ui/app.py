@@ -1,7 +1,8 @@
+from argparse import ArgumentParser
 import tkinter as tk
 from tkinter import ttk, messagebox
 from crypto.elgamal import make_keys, verify, hash_bytes, Signature
-from crypto.key_store import save_keys, load_keys
+from crypto.key_store import clear_keys, save_keys, load_keys
 from communication.transport import LocalTransport
 from application.services import Sender, Receiver
 
@@ -235,5 +236,13 @@ class App(tk.Tk):
         except ValueError:
             messagebox.showerror('Ошибка подписи', 'a и b должны быть целыми числами')
 
-def main():
+def main(argv=None):
+    parser = ArgumentParser()
+    parser.add_argument('--clear', action='store_true',
+                        help='удалить сохранённые ключи перед запуском')
+    if parser.parse_args(argv).clear:
+        try:
+            clear_keys()
+        except OSError as error:
+            parser.exit(1, f'Не удалось очистить сохранённые ключи: {error}\n')
     App().mainloop()

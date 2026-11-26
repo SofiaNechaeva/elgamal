@@ -4,6 +4,12 @@ from pathlib import Path
 from .elgamal import PublicKey, PrivateKey
 
 
+def clear_keys(folder='keys'):
+    folder = Path(folder)
+    (folder / 'public.json').unlink(missing_ok=True)
+    (folder / 'private.json').unlink(missing_ok=True)
+
+
 def save_keys(public, private, folder='keys'):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)

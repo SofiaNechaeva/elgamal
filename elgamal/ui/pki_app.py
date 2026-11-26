@@ -1,14 +1,16 @@
 """Отдельный интерфейс сетевой PKI."""
+from argparse import ArgumentParser
 import json
 import tkinter as tk
 import sys
 from pathlib import Path
+from queue import Empty
 from tkinter import ttk, messagebox
 from dataclasses import asdict
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pki_backend import Node, request, packed, signed, checked, random_hex
+from pki_backend import Node, request, packed, signed, checked, random_hex, clear_saved_nodes
 from crypto.elgamal import sign, verify, Signature, PublicKey
 
 
@@ -166,6 +168,16 @@ class NetworkApp(tk.Tk):
         self.log.insert('end', json.dumps(value, ensure_ascii=False, indent=2) + '\n')
         self.log.see('end')
 
+    def poll_certificate_logs(self):
+        while True:
+            try:
+                cert_log = self.node.certificate_logs.get_nowait()
+            except Empty:
+                break
+            self.log.insert('end', cert_log + '\n')
+            self.log.see('end')
+        self.after(250, self.poll_certificate_logs)
+
     def run(self, fn):
         try:
             fn()
@@ -178,12 +190,14 @@ class NetworkApp(tk.Tk):
             raise ValueError('Сначала запустите узел')
 
     def start(self):
-        if self.node:
+        node = self.node
+        if getattr(node, 'server', None) is not None:
             raise ValueError('Узел уже запущен')
-        name = self.fields['Имя'].get().strip()
-        if not name:
-            raise ValueError('Введите имя')
-        node = Node(name, ['root', 'ca', 'user'][self.role.current()])
+        if node is None:
+            name = self.fields['Имя'].get().strip()
+            if not name:
+                raise ValueError('Введите имя')
+            node = Node(name, ['root', 'ca', 'user'][self.role.current()])
         try:
             node.serve(int(self.fields['Порт'].get()))
         except Exception:
@@ -194,11 +208,14 @@ class NetworkApp(tk.Tk):
             node.chain = [node.certificate(node.name, 'root', asdict(node.public))]
             node.save()
         self.role.configure(state='disabled')
-        self.status.set(f'Узел {name} запущен; роль {node.role}')
+        self.fields['Имя'].set(node.name)
+        self.status.set(f'Узел {node.name} запущен; роль {node.role}')
         if node.public is not None:
             self.write({'Загружен сохранённый открытый ключ': asdict(node.public)})
         else:
             self.status.set('Узел запущен. Нажмите «Генерация ключей»')
+        if node.role in ('root', 'ca'):
+            self.poll_certificate_logs()
 
     def enroll(self):
         self.require_node()
@@ -311,7 +328,10 @@ class NetworkApp(tk.Tk):
             self.log.insert('end', cert_log + '\n')
         self.seen.clear()
         self.write({'Новый открытый ключ': asdict(self.node.public)})
-        self.status.set('Старый сертификат отозван, ключ заменён. Узлам нужно получить новые сертификаты.')
+        if getattr(self.node, 'server', None) is None:
+            self.status.set('Ключи и корневой сертификат сохранены. Нажмите «Запустить узел».')
+        else:
+            self.status.set('Старый сертификат отозван, ключ заменён. Узлам нужно получить новые сертификаты.')
 
     def rotate(self):
         self.generate()
@@ -413,7 +433,15 @@ class NetworkApp(tk.Tk):
         self.destroy()
 
 
-def main():
+def main(argv=None):
+    parser = ArgumentParser()
+    parser.add_argument('--clear', action='store_true',
+                        help='удалить сохранённые ключи и сертификаты сетевых узлов перед запуском')
+    if parser.parse_args(argv).clear:
+        try:
+            clear_saved_nodes()
+        except OSError as error:
+            parser.exit(1, f'Не удалось очистить сохранённые данные узлов: {error}\n')
     NetworkApp().mainloop()
 
 

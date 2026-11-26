@@ -5,8 +5,10 @@
 Требуется Python 3.10+ с установленным Tkinter. Сторонних Python-пакетов нет.
 
 ```bash
-python main.py
+python elgamal/main.py
 ```
+
+Чтобы удалить сохранённые ключи перед открытием приложения, запустите `python elgamal/main.py --clear`.
 
 В Linux, если `import tkinter` не работает, установите системный пакет `python3-tk`.
 

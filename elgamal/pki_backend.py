@@ -1,15 +1,27 @@
 """Серверная логика сетевого учебного режима."""
 import hashlib
 import json
+import re
 import threading
 import time
 import urllib.request
 from dataclasses import asdict
 from pathlib import Path
+from queue import SimpleQueue
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from crypto.elgamal import make_keys, sign, verify, modexp, PublicKey, PrivateKey, Signature
 from crypto import number_provider as numbers
 from communication.transport import HttpTransport, RootGuard
+
+
+DEFAULT_STORAGE = Path(__file__).resolve().parent / 'network_data'
+
+
+def clear_saved_nodes(storage=None):
+    folder = DEFAULT_STORAGE if storage is None else Path(storage)
+    for path in folder.glob('*'):
+        if re.fullmatch(r'[0-9a-f]{64}\.(json|tmp)', path.name) and path.is_file():
+            path.unlink(missing_ok=True)
 
 
 def random_hex(byte_count):
@@ -45,11 +57,12 @@ def request(url, path, body=None):
 class Node:
     def __init__(self, name, role, storage=None):
         self.name, self.role = name, role
-        base = Path(storage) if storage is not None else Path(__file__).resolve().parent / 'network_data'
+        base = DEFAULT_STORAGE if storage is None else Path(storage)
         self.state_file = base / (hashlib.sha256(packed([role, name])).hexdigest() + '.json')
         self.lock = threading.RLock()
         self.public = self.private = None
         self.chain, self.registry, self.messages = [], {}, []
+        self.certificate_logs = SimpleQueue()
         self.trusted_root = None
         self.transport = HttpTransport()
         self.parent_url = ''
@@ -141,6 +154,9 @@ class Node:
                f"Поля сертификата: subject={name}; role={role}; issuer={self.name}; expires={body['expires']}",
                f'Открытый ключ: {public}', 'Подпись сертификата вычислена закрытым ключом издателя:', sign_log,
                f'Сертификат JSON: {json.dumps(cert, ensure_ascii=False, indent=2)}']
+        if self.role == 'root' and role == 'ca':
+            _, verification_log = verify(packed(body), signature, self.public)
+            log.append(verification_log)
         return cert, '\n'.join(log)
 
     def certificate(self, name, role, public):
@@ -223,12 +239,15 @@ class Node:
                     if self.certificate_id(old_cert) not in self.revoked:
                         raise ValueError('Сначала отзовите действующий сертификат')
                     self.registry.pop(name)
-                if sum(c[-1]['body']['role'] == expected for c in self.registry.values()) >= 2:
+                if self.role == 'ca' and sum(
+                    c[-1]['body']['role'] == 'user' for c in self.registry.values()
+                ) >= 2:
                     raise ValueError('У центра уже два подчинённых')
-                cert, _ = self.certificate_with_log(name, expected, body['public'])
+                cert, cert_log = self.certificate_with_log(name, expected, body['public'])
                 chain = self.chain + [cert]
                 self.registry[name] = chain
                 self.save()
+                self.certificate_logs.put(cert_log)
                 return chain
             if self.role != 'root':
                 raise ValueError('Операция доступна только корневому УЦ')
