@@ -162,13 +162,9 @@ class Node:
     def certificate(self, name, role, public):
         return self.certificate_with_log(name, role, public)[0]
 
-    def validate(self, chain):
-        if not chain or len(chain) > 3:
-            raise ValueError('Недоверенная цепочка')
-        if self.role == 'root':
-            if chain[0] != self.chain[0]:
-                raise ValueError('Недоверенная цепочка')
-        elif not self.chain or chain[:len(self.chain)] != self.chain:
+    def validate(self, chain, *, root_only=False):
+        trusted_chain = self.chain[:1] if root_only or self.role == 'root' else self.chain
+        if not trusted_chain or not chain or len(chain) > 3 or chain[:len(trusted_chain)] != trusted_chain:
             raise ValueError('Недоверенная цепочка')
         for index, cert in enumerate(chain):
             body = cert['body']
@@ -178,7 +174,45 @@ class Node:
                 raise ValueError('Неверный или просроченный сертификат')
         return chain[-1]['body']
 
+    def resolve(self, data):
+        name = data['subject']
+        route = [self.name]
+        with self.lock:
+            if not self.chain:
+                raise ValueError('У центра нет сертификата')
+            chain = self.registry.get(name)
+            targets = []
+            if chain is None and not data.get('local_only'):
+                if self.role == 'ca':
+                    targets = [(self.parent_url, self.chain[:1])]
+                else:
+                    targets = [(url, self.registry[ca_name]) for ca_name, url in self.ca_urls.items()]
+
+        # Корень может опросить этот УЦ в ходе того же запроса.
+        for url, issuer_chain in targets:
+            result = request(url, '/resolve', {'subject': name, 'local_only': self.role == 'root'})
+            answer = checked(result['answer'], issuer_chain[-1]['body']['public'])
+            if answer['subject'] != name:
+                raise ValueError('Ответ получен для другого отправителя')
+            candidate = answer['chain']
+            if candidate is not None:
+                if candidate[:len(issuer_chain)] != issuer_chain or candidate[-1]['body']['subject'] != name:
+                    raise ValueError('Неверная цепочка в ответе УЦ')
+                chain = candidate
+                route += answer['route']
+                break
+
+        with self.lock:
+            if chain is not None:
+                if self.role == 'root' or (len(chain) == 3 and chain[:2] == self.chain):
+                    self.check_status(chain)
+                else:
+                    self.validate(chain, root_only=True)
+            return {'answer': signed({'subject': name, 'chain': chain, 'route': route}, self.private)}
+
     def handle(self, path, data):
+        if path == '/resolve' and self.role in ('root', 'ca'):
+            return self.resolve(data)
         with self.lock:
             if path == '/status':
                 self.check_status(data['chain'])
@@ -196,31 +230,6 @@ class Node:
             if path == '/deliver' and self.role == 'user':
                 self.transport.queue.put(packed(data))
                 return {'ok': True}
-            if path == '/resolve' and self.role in ('root', 'ca'):
-                name = data['subject']
-                route = [self.name]
-                chain = self.registry.get(name)
-                if chain is None and not data.get('local_only'):
-                    if self.role == 'ca':
-                        result = request(self.parent_url, '/resolve', {'subject': name})
-                        checked(result['answer'], self.chain[0]['body']['public'])
-                        chain = result['answer']['body']['chain']
-                        route += result['answer']['body']['route']
-                    else:
-                        for ca_name, url in self.ca_urls.items():
-                            result = request(url, '/resolve', {'subject': name, 'local_only': True})
-                            checked(result['answer'], self.registry[ca_name][-1]['body']['public'])
-                            if result['answer']['body']['chain'] is not None:
-                                chain = result['answer']['body']['chain']
-                                route += result['answer']['body']['route']
-                                break
-                if chain is not None:
-                    self.validate(chain)
-                    if self.role == 'root':
-                        self.check_status(chain)
-                    elif len(chain) == 3 and chain[:2] == self.chain:
-                        self.check_status(chain)
-                return {'answer': signed({'subject': name, 'chain': chain, 'route': route}, self.private)}
             if path == '/root':
                 return self.chain[:1]
             if path == '/enroll':

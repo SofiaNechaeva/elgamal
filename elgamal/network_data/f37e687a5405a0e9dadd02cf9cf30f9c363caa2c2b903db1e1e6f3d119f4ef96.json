@@ -1,1 +1,0 @@
-{"ca_urls":{},"chain":[{"body":{"expires":1795765586,"issuer":"root","public":{"A":2,"p":2547655403,"y":2126034176},"role":"root","subject":"root"},"signature":{"a":2458354538,"b":327980432}}],"parent_url":"","private":{"A":2,"p":2547655403,"xi":283376837,"y":2126034176},"public":{"A":2,"p":2547655403,"y":2126034176},"registry":{},"revoked":[],"trusted_root":null}

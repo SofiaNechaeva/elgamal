@@ -300,6 +300,7 @@ class NetworkApp(tk.Tk):
             self.role.configure(state='disabled')
         self.require_node()
         old_chain = self.node.chain
+        had_issued_certificates = bool(self.node.registry)
         if self.node.public is not None:
             if not messagebox.askyesno('Замена ключа', 'Сначала отозвать действующий сертификат у издателя, затем создать и сохранить новую пару ключей?'):
                 return
@@ -328,10 +329,19 @@ class NetworkApp(tk.Tk):
             self.log.insert('end', cert_log + '\n')
         self.seen.clear()
         self.write({'Новый открытый ключ': asdict(self.node.public)})
-        if getattr(self.node, 'server', None) is None:
-            self.status.set('Ключи и корневой сертификат сохранены. Нажмите «Запустить узел».')
+        if self.node.role == 'root':
+            status = 'Ключи и корневой сертификат сохранены.'
+            if old_chain:
+                status = 'Старый корневой сертификат отозван. Новый сертификат и ключи сохранены.'
         else:
-            self.status.set('Старый сертификат отозван, ключ заменён. Узлам нужно получить новые сертификаты.')
+            status = 'Ключи сохранены. Нажмите «Получить свой сертификат».'
+            if old_chain:
+                status = 'Старый сертификат отозван. ' + status
+        if old_chain and self.node.role in ('root', 'ca') and had_issued_certificates:
+            status += ' Подчинённым узлам нужно получить новые сертификаты.'
+        if getattr(self.node, 'server', None) is None:
+            status += ' Нажмите «Запустить узел».'
+        self.status.set(status)
 
     def rotate(self):
         self.generate()
@@ -388,7 +398,7 @@ class NetworkApp(tk.Tk):
         answer = checked(result['answer'], self.node.chain[-2]['body']['public'])
         if answer['subject'] != body['sender'] or answer['chain'] is None:
             raise ValueError('Отправитель не найден центрами')
-        identity = self.node.validate(answer['chain'])
+        identity = self.node.validate(answer['chain'], root_only=True)
         if identity['subject'] != body['sender'] or identity['role'] != 'user':
             raise ValueError('Неверный сертификат отправителя')
         status = request(self.fields['Корневой URL'].get(), '/status', {'chain': answer['chain']})
